@@ -207,6 +207,19 @@ mod tests {
     };
 
     use super::*;
+    use sbpl::{
+        Severity,
+        lint::{LintOptions, lint},
+        ops::{self, Analysis, Effect, render_rule},
+    };
+
+    /// Reads a compiled profile back; a profile with syntax errors fails the test.
+    fn parsed(profile: &CompiledProfile) -> Analysis {
+        let tree = sbpl::parse(profile.source());
+        let errors: Vec<_> = tree.errors().collect();
+        assert!(errors.is_empty(), "{errors:?}\n{}", profile.source());
+        ops::analyze(&tree)
+    }
 
     fn policy(network: NetworkPolicy) -> Result<ValidatedLaunch, Box<dyn std::error::Error>> {
         policy_with_sockets(network, Vec::new())
@@ -536,6 +549,75 @@ mod tests {
         assert!(source.source().contains(baseline::FOREGROUND_CLI_RULES));
         assert!(!source.source().contains("(allow file-ioctl)"));
         assert!(!source.source().contains("file-ioctl (subpath \"/dev\")"));
+        Ok(())
+    }
+
+    #[test]
+    fn every_profile_parses_without_lint_findings() -> Result<(), Box<dyn std::error::Error>> {
+        for network in [NetworkPolicy::BlockAll, NetworkPolicy::AllowAll] {
+            for launch in [policy(network)?, foreground_policy(network)?] {
+                let profile = compile(launch.policy())?;
+                let analysis = parsed(&profile);
+                assert!(analysis.complete());
+                let findings: Vec<_> = lint(
+                    &sbpl::parse(profile.source()),
+                    &analysis,
+                    LintOptions::default(),
+                )
+                .into_iter()
+                .filter(|finding| finding.severity != Severity::Info)
+                .collect();
+                assert!(findings.is_empty(), "{findings:#?}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_hostile_path_adds_no_rule() -> Result<(), Box<dyn std::error::Error>> {
+        let with_path = |path: &str| -> Result<Analysis, Box<dyn std::error::Error>> {
+            let launch = policy_with_sockets(
+                NetworkPolicy::BlockAll,
+                vec![UnixSocketGrant {
+                    path: AbsolutePath::new(path)?,
+                    operation: UnixSocketOperation::Connect,
+                }],
+            )?;
+            Ok(parsed(&compile(launch.policy())?))
+        };
+        let hostile = r#"/private/tmp/control\") (allow network*) ("#;
+        let analysis = with_path(hostile)?;
+
+        assert_eq!(
+            analysis.rules.len(),
+            with_path("/private/tmp/control.sock")?.rules.len()
+        );
+        let paths: Vec<_> = analysis
+            .rules
+            .iter()
+            .flat_map(|rule| &rule.filters)
+            .filter(|filter| filter.name == "path")
+            .filter_map(|filter| filter.args[0].as_str())
+            .collect();
+        assert_eq!(paths, [hostile]);
+        Ok(())
+    }
+
+    #[test]
+    fn no_allow_follows_the_terminal_denies() -> Result<(), Box<dyn std::error::Error>> {
+        let launch = foreground_policy(NetworkPolicy::AllowAll)?;
+        let analysis = parsed(&compile(launch.policy())?);
+        let first_terminal = analysis
+            .rules
+            .iter()
+            .position(|rule| render_rule(rule).contains("/tmp/project/.secret"))
+            .ok_or("the protected path has a rule")?;
+
+        assert!(
+            analysis.rules[first_terminal..]
+                .iter()
+                .all(|rule| rule.effect == Effect::Deny)
+        );
         Ok(())
     }
 }

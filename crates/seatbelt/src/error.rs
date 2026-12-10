@@ -7,8 +7,8 @@ use thiserror::Error;
 pub enum SeatbeltError {
     /// A value cannot be embedded safely in one SBPL string literal.
     #[error("Seatbelt policy contains an unsupported control character")]
-    ControlCharacter,
-    /// A native C string or policy value contains an embedded NUL.
+    ControlCharacter(#[from] sbpl::ops::QuoteError),
+    /// A native C string contains an embedded NUL.
     #[error("Seatbelt policy contains a NUL byte")]
     Nul,
     /// The validated policy contains a capability this backend cannot lower.

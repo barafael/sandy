@@ -1,5 +1,7 @@
 //! Single SBPL string-literal escaping boundary.
 
+use sbpl::ops::{QuoteError, try_quote};
+
 use crate::SeatbeltError;
 
 /// Produces one quoted SBPL string literal from a validated policy value.
@@ -8,24 +10,14 @@ use crate::SeatbeltError;
 /// encoded because Apple's private parser behavior is not a stable serialization contract for
 /// them, and accepting literal newlines would make generated-policy review unsafe.
 pub(crate) fn quoted(value: &str) -> Result<String, SeatbeltError> {
-    if value.as_bytes().contains(&0) {
-        return Err(SeatbeltError::Nul);
+    // `try_quote` rejects ASCII control characters only; Sandy also rejects C1 (U+0080..=U+009F).
+    if let Some((offset, character)) = value
+        .char_indices()
+        .find(|(_, character)| character.is_control())
+    {
+        return Err(QuoteError { offset, character }.into());
     }
-    if value.chars().any(char::is_control) {
-        return Err(SeatbeltError::ControlCharacter);
-    }
-
-    let mut output = String::with_capacity(value.len() + 2);
-    output.push('"');
-    for character in value.chars() {
-        match character {
-            '\\' => output.push_str("\\\\"),
-            '"' => output.push_str("\\\""),
-            other => output.push(other),
-        }
-    }
-    output.push('"');
-    Ok(output)
+    Ok(try_quote(value)?)
 }
 
 #[cfg(test)]
@@ -40,9 +32,14 @@ mod tests {
 
     #[test]
     fn rejects_control_characters() {
-        assert!(matches!(
-            quoted("/tmp/a\nb"),
-            Err(SeatbeltError::ControlCharacter)
-        ));
+        for value in ["/tmp/a\nb", "/tmp/a\0b", "/tmp/a\u{7f}b", "/tmp/a\u{85}b"] {
+            assert!(matches!(
+                quoted(value),
+                Err(SeatbeltError::ControlCharacter(QuoteError {
+                    offset: 6,
+                    ..
+                }))
+            ));
+        }
     }
 }
